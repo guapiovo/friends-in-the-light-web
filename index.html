@@ -171,6 +171,35 @@ html, body {
 	if (window.AudioContext) window.AudioContext = wrapAudioContext(window.AudioContext);
 	if (window.webkitAudioContext) window.webkitAudioContext = wrapAudioContext(window.webkitAudioContext);
 
+	// Fix AudioWorklet.addModule 401 on authenticated preview domains (e.g. EdgeOne .edgeone.dev):
+	// Web Audio spec omits cookies on addModule() by default; fetch with credentials + page query token and pass a Blob URL!
+	if (window.AudioWorklet && AudioWorklet.prototype && AudioWorklet.prototype.addModule) {
+		const origAddModule = AudioWorklet.prototype.addModule;
+		AudioWorklet.prototype.addModule = function (moduleURL, options) {
+			const self = this;
+			try {
+				const urlStr = String(moduleURL);
+				if (urlStr.startsWith('blob:') || urlStr.startsWith('data:')) {
+					return origAddModule.call(self, moduleURL, options);
+				}
+				const withSearch = (!urlStr.includes('?') && window.location.search) ? (urlStr + window.location.search) : urlStr;
+				return fetch(withSearch, { credentials: 'include' }).then(function (resp) {
+					if (!resp.ok) {
+						return origAddModule.call(self, moduleURL, options);
+					}
+					return resp.text().then(function (code) {
+						const blobUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+						return origAddModule.call(self, blobUrl, options);
+					});
+				}).catch(function () {
+					return origAddModule.call(self, moduleURL, options);
+				});
+			} catch (e) {
+				return origAddModule.call(self, moduleURL, options);
+			}
+		};
+	}
+
 	// Tiny 0.05s silent PCM WAV data URI to wake iOS hardware audio route even when physical silent switch is ON
 	const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 	let silentEl = null;
