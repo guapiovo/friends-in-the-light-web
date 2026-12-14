@@ -294,6 +294,7 @@ const engine = new Engine(GODOT_CONFIG);
 
 		engine.start({
 			canvas: document.getElementById('canvas'),
+			args: ['--main-pack', 'index.pck'],
 		}).then(function () {
 			if (window.__unlockIOSAudio) window.__unlockIOSAudio();
 			statusOverlay.style.opacity = '0';
