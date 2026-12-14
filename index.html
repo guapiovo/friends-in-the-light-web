@@ -304,13 +304,18 @@ const engine = new Engine(GODOT_CONFIG);
 		}, displayFailureNotice);
 	}
 
-	// Track download progress smoothly while preloading WASM + PCK
-	const totalBytes = (GODOT_CONFIG.fileSizes['index.wasm'] || 0) + (GODOT_CONFIG.fileSizes['index.pck'] || 0);
-	let wasmLoaded = 0;
-	let pckLoaded = 0;
-	function updateProgress() {
+	// Transparently reassemble 19MB-chunked index.wasm & index.pck (for <=25MB static CDN compatibility)
+	// while updating the live 0%..100% progress bar!
+	const CHUNK_MAP = {
+		'index.wasm': { parts: 2, mime: 'application/wasm', total: GODOT_CONFIG.fileSizes['index.wasm'] || 39514754 },
+		'index.pck':  { parts: 4, mime: 'application/octet-stream', total: GODOT_CONFIG.fileSizes['index.pck'] || 75826088 },
+	};
+	const totalBytes = CHUNK_MAP['index.wasm'].total + CHUNK_MAP['index.pck'].total;
+	let loadedBytes = 0;
+	function updateProgress(delta) {
+		loadedBytes += delta;
 		if (totalBytes > 0) {
-			const pct = Math.min(100, Math.round(((wasmLoaded + pckLoaded) / totalBytes) * 100));
+			const pct = Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
 			progressBar.style.width = pct + '%';
 			statusSub.textContent = '正在点亮秦淮河灯会…… ' + pct + '%';
 		}
@@ -319,37 +324,53 @@ const engine = new Engine(GODOT_CONFIG);
 	const origFetch = window.fetch;
 	if (origFetch) {
 		window.fetch = function (input, init) {
-			const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-			return origFetch.apply(this, arguments).then(function (resp) {
-				if (!resp.body || (!url.includes('index.pck') && !url.includes('index.wasm'))) {
-					return resp;
-				}
-				const isPck = url.includes('index.pck');
-				const reader = resp.body.getReader();
-				const stream = new ReadableStream({
-					start(controller) {
-						function pump() {
-							reader.read().then(function (res) {
-								if (res.done) {
-									controller.close();
-									return;
+			const rawUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+			const cleanPath = rawUrl.split('?')[0];
+			let matchKey = null;
+			if (cleanPath.endsWith('index.wasm')) matchKey = 'index.wasm';
+			else if (cleanPath.endsWith('index.pck')) matchKey = 'index.pck';
+
+			if (!matchKey) {
+				return origFetch.apply(this, arguments);
+			}
+
+			const info = CHUNK_MAP[matchKey];
+			const baseUrl = cleanPath;
+			const stream = new ReadableStream({
+				async start(controller) {
+					try {
+						for (let i = 0; i < info.parts; i++) {
+							const r = await origFetch(baseUrl + '.part' + i);
+							if (!r.ok) {
+								throw new Error('Failed to fetch ' + matchKey + '.part' + i + ' (HTTP ' + r.status + ')');
+							}
+							if (r.body && r.body.getReader) {
+								const reader = r.body.getReader();
+								while (true) {
+									const res = await reader.read();
+									if (res.done) break;
+									updateProgress(res.value.byteLength);
+									controller.enqueue(res.value);
 								}
-								if (isPck) pckLoaded += res.value.byteLength;
-								else wasmLoaded += res.value.byteLength;
-								updateProgress();
-								controller.enqueue(res.value);
-								pump();
-							}).catch(function (e) { controller.error(e); });
+							} else {
+								const buf = new Uint8Array(await r.arrayBuffer());
+								updateProgress(buf.byteLength);
+								controller.enqueue(buf);
+							}
 						}
-						pump();
+						controller.close();
+					} catch (err) {
+						controller.error(err);
 					}
-				});
-				return new Response(stream, {
-					headers: resp.headers,
-					status: resp.status,
-					statusText: resp.statusText,
-				});
+				}
 			});
+			return Promise.resolve(new Response(stream, {
+				status: 200,
+				headers: {
+					'Content-Type': info.mime,
+					'Content-Length': String(info.total),
+				},
+			}));
 		};
 	}
 
